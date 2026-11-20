@@ -19,7 +19,7 @@ DHT dht(DHTPIN, DHTTYPE);
 
 // ---------------------- UMBRALES DE ALERTA ----------------------
 #define UMBRAL_TEMP   28.5
-#define UMBRAL_GAS    2000
+#define UMBRAL_GAS    2200
 
 // ---------------------- CONFIGURACIÓN DEL FILTRO ----------------------
 #define WINDOW_SIZE 10

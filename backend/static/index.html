@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dashboard IoT - CETI</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --txt:#e2e8f0; --mut:#94a3b8; --ok:#22c55e; --warn:#ef4444; --acc:#38bdf8; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, sans-serif; background:var(--bg); color:var(--txt); padding:16px; }
+  header { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:16px; }
+  h1 { font-size:1.2rem; margin:0; }
+  h3 { margin:16px 0 8px; }
+  .pill { padding:4px 12px; border-radius:999px; font-size:.8rem; background:var(--card); }
+  .pill.on { color:var(--ok); } .pill.off { color:var(--warn); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:12px; margin-bottom:16px; }
+  .card { background:var(--card); border-radius:12px; padding:16px; }
+  .card .lbl { color:var(--mut); font-size:.8rem; }
+  .card .val { font-size:2rem; font-weight:700; margin-top:4px; }
+  .card .est { font-size:.8rem; margin-top:4px; min-height:1em; }
+  .OK { color:var(--ok); } .ALERTA { color:var(--warn); }
+  .charts { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:12px; margin-bottom:16px; }
+  .chart { background:var(--card); border-radius:12px; padding:12px; }
+  .chart .ttl { color:var(--mut); font-size:.8rem; margin-bottom:6px; }
+  canvas { width:100%; height:170px; display:block; }
+  pre { background:var(--card); padding:12px; border-radius:12px; overflow:auto; font-size:.8rem; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Dashboard IoT · ESP32_EDGE_01</h1>
+  <div><span id="ws" class="pill off">WebSocket: desconectado</span>
+       <span id="node" class="pill off">Nodo: desconocido</span></div>
+</header>
+
+<section class="grid">
+  <div class="card"><div class="lbl">Temperatura (°C)</div><div class="val" id="temp">--</div><div class="est" id="e_temp"></div></div>
+  <div class="card"><div class="lbl">Humedad (%)</div><div class="val" id="hum">--</div></div>
+  <div class="card"><div class="lbl">Gas MQ135</div><div class="val" id="gas">--</div><div class="est" id="e_gas"></div></div>
+  <div class="card"><div class="lbl">RSSI (dBm)</div><div class="val" id="rssi">--</div></div>
+  <div class="card"><div class="lbl">Heap libre (bytes)</div><div class="val" id="heap">--</div></div>
+  <div class="card"><div class="lbl">Paquetes perdidos (seq)</div><div class="val" id="lost">0</div></div>
+</section>
+
+<section class="charts">
+  <div class="chart"><div class="ttl">Temperatura (°C)</div><canvas id="c_temp" width="600" height="170"></canvas></div>
+  <div class="chart"><div class="ttl">Humedad (%)</div><canvas id="c_hum" width="600" height="170"></canvas></div>
+  <div class="chart"><div class="ttl">Gas MQ135 </div><canvas id="c_gas" width="600" height="170"></canvas></div>
+</section>
+
+<h3>Último payload JSON</h3>
+<pre id="json">esperando datos...</pre>
+
+<script>
+const MAX = 60;
+const series = { temp: [], hum: [], gas: [] };
+const $ = id => document.getElementById(id);
+let lastSeq = null, lost = 0;
+
+function drawChart(canvasId, arr, color) {
+  const c = $(canvasId), g = c.getContext("2d");
+  g.clearRect(0, 0, c.width, c.height);
+  if (arr.length < 2) return;
+  let lo = Math.min(...arr), hi = Math.max(...arr);
+  if (hi - lo < 1e-6) { lo -= 1; hi += 1; }
+  const pad = (hi - lo) * 0.1; lo -= pad; hi += pad;
+  const rng = hi - lo;
+  g.beginPath(); g.strokeStyle = color; g.lineWidth = 2;
+  arr.forEach((v, i) => {
+    const x = (i / (MAX - 1)) * (c.width - 60) + 50;
+    const y = c.height - 15 - ((v - lo) / rng) * (c.height - 30);
+    i ? g.lineTo(x, y) : g.moveTo(x, y);
+  });
+  g.stroke();
+  g.fillStyle = "#94a3b8"; g.font = "12px sans-serif";
+  g.fillText(hi.toFixed(1), 4, 18);
+  g.fillText(lo.toFixed(1), 4, c.height - 6);
+}
+
+function drawAll() {
+  drawChart("c_temp", series.temp, "#f59e0b");
+  drawChart("c_hum",  series.hum,  "#38bdf8");
+  drawChart("c_gas",  series.gas,  "#22c55e");
+}
+
+function setEstado(el, v) { el.textContent = v; el.className = "est " + v; }
+
+function onTelemetry(d) {
+  // Ignora mensajes que no sigan el formato de la Práctica #1 (p. ej. pruebas viejas)
+  if (d.temp_filtered === undefined || d.hum_filtered === undefined || d.gas_filtered === undefined) return;
+
+  $("temp").textContent = d.temp_filtered.toFixed(1);
+  $("hum").textContent  = d.hum_filtered.toFixed(1);
+  $("gas").textContent  = d.gas_filtered.toFixed(1);
+  $("rssi").textContent = d.rssi;
+  $("heap").textContent = d.heap_free;
+  setEstado($("e_temp"), d.estado_temp);
+  setEstado($("e_gas"),  d.estado_gas);
+  $("json").textContent = JSON.stringify(d, null, 2);
+
+  if (lastSeq !== null && d.seq > lastSeq + 1) lost += d.seq - lastSeq - 1;
+  lastSeq = d.seq;
+  $("lost").textContent = lost;
+
+  series.temp.push(d.temp_filtered);
+  series.hum.push(d.hum_filtered);
+  series.gas.push(d.gas_filtered);
+  for (const k in series) if (series[k].length > MAX) series[k].shift();
+}
+
+function connect() {
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const ws = new WebSocket(`${proto}://${location.host}/ws`);
+  ws.onopen = () => { $("ws").textContent = "WebSocket: conectado"; $("ws").className = "pill on"; };
+  ws.onclose = () => { $("ws").textContent = "WebSocket: reconectando..."; $("ws").className = "pill off"; setTimeout(connect, 2000); };
+  ws.onmessage = ev => {
+    const m = JSON.parse(ev.data);
+    if (m.type === "history") { m.data.forEach(onTelemetry); drawAll(); }
+    else if (m.type === "telemetria") { onTelemetry(m.data); drawAll(); }
+    else if (m.type === "status") {
+      const on = m.data.online;
+      $("node").textContent = "Nodo: " + (on ? "en línea" : "fuera de línea");
+      $("node").className = "pill " + (on ? "on" : "off");
+    }
+  };
+}
+connect();
+</script>
+</body>
+</html>
