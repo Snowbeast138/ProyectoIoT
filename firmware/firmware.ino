@@ -1,10 +1,14 @@
 /*
- * Práctica #2 - Middleware IoT: ESP32 -> MQTT (Mosquitto) -> FastAPI -> WebSocket
- * Nodo Sensor ESP32: DHT11 (Temperatura/Humedad) + MQ135 (Calidad de Aire)
- * Sistemas IoT y Procesamiento en el Borde - CETI Plantel Colomos
+ * Práctica #3 - Sistema IoT Full-Stack Bidireccional, Persistencia y Métricas
+ * ESP32 -> MQTT (Mosquitto) -> FastAPI -> SQLite + WebSocket -> Dashboard
+ * Dashboard -> WebSocket -> FastAPI -> MQTT -> ESP32 (LED / intervalo de envío)
  *
- * Mantiene la lógica de la Práctica #1 (filtro de promedio móvil por variable,
- * umbrales, estados OK/ALERTA y JSON) y agrega la publicación por MQTT.
+ * Continúa la Práctica #2 (DHT11 + MQ135, filtro de promedio móvil, umbrales)
+ * y agrega:
+ *   - Payload con sensor_value, sequence_id y timestamp_ms (obligatorios)
+ *   - Suscripción al tópico de control + callback MQTT (LED y cambio de intervalo)
+ *   - Acuse de cada comando por el tópico de estado (con command_id)
+ *   - Intervalo de publicación configurable (100 / 500 / 1000 ms) para las pruebas
  *
  * Integrantes:
  *  - Guillermo Isaac Vallin Cueva
@@ -18,58 +22,140 @@
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
 #include <DHT.h>
+#include <sys/time.h>
+#include <time.h>
 
 // ---------------------- RED Y BROKER (CAMBIAR) ----------------------
 const char* WIFI_SSID = "INFINITUMC8BF";
 const char* WIFI_PASS = "Hz29xZuStT";
-const char* MQTT_HOST = "192.168.1.83";   // IP de la PC donde corre Mosquitto
+const char* MQTT_HOST = "192.168.1.78";   // IP de la PC donde corre Mosquitto
 const uint16_t MQTT_PORT = 1883;
 
-const char* NODE_ID      = "ESP32_EDGE_01";
-const char* TOPIC_TELEM  = "ceti/iot/esp32_edge_01/telemetria";
-const char* TOPIC_STATUS = "ceti/iot/esp32_edge_01/status";
+const char* NODE_ID       = "ESP32_EDGE_01";
+const char* TOPIC_TELEM   = "ceti/iot/esp32_edge_01/telemetria";
+const char* TOPIC_STATUS  = "ceti/iot/esp32_edge_01/status";
+const char* TOPIC_CONTROL = "ceti/iot/esp32_edge_01/control";   // Web -> ESP32
+const char* TOPIC_ESTADO  = "ceti/iot/esp32_edge_01/estado";    // ESP32 -> Web (acuse)
 
-// ---------------------- CONFIGURACIÓN DE PINES ----------------------
+// ---------------------- PINES ----------------------
 #define DHTPIN 4
 #define DHTTYPE DHT11
 #define MQ135_PIN 34
+#define LED_PIN 13
 
 DHT dht(DHTPIN, DHTTYPE);
 
-// ---------------------- UMBRALES DE ALERTA ----------------------
+// ---------------------- UMBRALES ----------------------
 #define UMBRAL_TEMP   28.5
 #define UMBRAL_GAS    2200
 
-// ---------------------- CONFIGURACIÓN DEL FILTRO ----------------------
+// ---------------------- FILTRO PROMEDIO MÓVIL ----------------------
 #define WINDOW_SIZE 10
 
-float tempBuffer[WINDOW_SIZE];
-float humBuffer[WINDOW_SIZE];
-float gasBuffer[WINDOW_SIZE];
+struct MediaMovil {
+  float buf[WINDOW_SIZE];
+  int idx = 0;
+  int n = 0;
+  float add(float v) {
+    buf[idx] = v;
+    idx = (idx + 1) % WINDOW_SIZE;
+    if (n < WINDOW_SIZE) n++;
+    float s = 0;
+    for (int i = 0; i < n; i++) s += buf[i];
+    return s / n;
+  }
+};
 
-int bufferIndex = 0;
-bool bufferLleno = false;
+MediaMovil fTemp, fHum, fGas;
 
 // ---------------------- TEMPORIZACIÓN ----------------------
-const unsigned long SAMPLE_INTERVAL_MS = 2000;
+// El DHT11 NO se puede leer más rápido que ~1 Hz, así que se lee cada 2 s y se
+// reutiliza el último valor; el MQ135 (ADC) sí se lee en cada publicación.
+const unsigned long DHT_INTERVAL_MS       = 2000;
 const unsigned long RECONNECT_INTERVAL_MS = 5000;
-unsigned long lastSampleTime = 0;
+unsigned long publishIntervalMs = 1000;     // cambiable por MQTT: 100 / 500 / 1000
+unsigned long lastDhtRead   = 0;
+unsigned long lastPublish   = 0;
 unsigned long prevReconnect = 0;
-unsigned long seq = 0;
+unsigned long sequenceId    = 0;            // sequence_id: contador global de mensajes
+
+// Últimos valores del DHT11
+bool  dhtListo = false;
+float tempRaw = 0, humRaw = 0, tempFilt = 0, humFilt = 0;
+
+bool ledOn = false;
 
 WiFiClient wifiClient;
 PubSubClient mqtt(wifiClient);
 
-// ---------------------- FILTRO DE PROMEDIO MÓVIL ----------------------
-float promedioMovil(float buffer[], float nuevaLectura) {
-  buffer[bufferIndex] = nuevaLectura;
-  int cantidadValida = bufferLleno ? WINDOW_SIZE : (bufferIndex + 1);
-  float suma = 0;
-  for (int i = 0; i < cantidadValida; i++) suma += buffer[i];
-  return suma / cantidadValida;
+float r2(float x) { return round(x * 100.0) / 100.0; }
+
+// Tiempo Unix en ms (requiere NTP). Devuelve false si todavía no hay hora válida.
+bool epochMs(int64_t &out) {
+  struct timeval tv;
+  gettimeofday(&tv, nullptr);
+  if (tv.tv_sec < 1700000000) return false;
+  out = (int64_t)tv.tv_sec * 1000LL + tv.tv_usec / 1000;
+  return true;
 }
 
-float r2(float x) { return round(x * 100.0) / 100.0; }
+// ---------------------- ACUSE DE COMANDO ----------------------
+void publicarEstado(const char* action, const char* state, bool applied, const char* commandId) {
+  StaticJsonDocument<320> doc;               // antes: 256
+  doc["node_id"]     = NODE_ID;
+  doc["action"]      = action;
+  doc["state"]       = state;
+  doc["applied"]     = applied;
+  doc["command_id"]  = commandId;
+  doc["interval_ms"] = publishIntervalMs;
+  doc["uptime_ms"]   = millis();
+
+  int64_t ms;                                // NUEVO: hora de la ESP32 al responder
+  if (epochMs(ms)) doc["t_esp_ms"] = ms;
+
+  char out[320];                             // antes: 256
+  size_t n = serializeJson(doc, out, sizeof(out));
+  mqtt.publish(TOPIC_ESTADO, (const uint8_t*)out, n, false);
+}
+
+// ---------------------- CALLBACK MQTT (Web -> ESP32) ----------------------
+// Comandos aceptados (JSON):
+//   {"action":"led","state":"ON"|"OFF","command_id":"abc123"}
+//   {"action":"set_interval","interval_ms":100|500|1000,"command_id":"abc123"}
+void onMqttMessage(char* topic, byte* payload, unsigned int length) {
+  StaticJsonDocument<256> cmd;
+  if (deserializeJson(cmd, payload, length)) {
+    Serial.println("{\"error\":\"comando JSON invalido\"}");
+    return;
+  }
+
+  // Se copian los textos ANTES de publicar: PubSubClient reutiliza el mismo
+  // buffer para recibir y publicar, y pisaría el command_id.
+  char action[24], state[16], commandId[24];
+  strlcpy(action,    cmd["action"]     | "", sizeof(action));
+  strlcpy(state,     cmd["state"]      | "", sizeof(state));
+  strlcpy(commandId, cmd["command_id"] | "", sizeof(commandId));
+  long intervalo = cmd["interval_ms"] | 0;
+
+  bool applied = false;
+
+  if (strcmp(action, "led") == 0) {
+    if (strcmp(state, "ON") == 0)       { ledOn = true;  digitalWrite(LED_PIN, HIGH); applied = true; }
+    else if (strcmp(state, "OFF") == 0) { ledOn = false; digitalWrite(LED_PIN, LOW);  applied = true; }
+    publicarEstado("led", ledOn ? "ON" : "OFF", applied, commandId);
+  } else if (strcmp(action, "set_interval") == 0) {
+    if (intervalo >= 50 && intervalo <= 60000) {
+      publishIntervalMs = (unsigned long)intervalo;
+      applied = true;
+    }
+    publicarEstado("set_interval", applied ? "OK" : "RECHAZADO", applied, commandId);
+  } else {
+    publicarEstado(action, "DESCONOCIDO", false, commandId);
+  }
+
+  Serial.printf("[CMD] action=%s state=%s interval=%ld applied=%d id=%s\n",
+                action, state, intervalo, applied, commandId);
+}
 
 // ---------------------- WIFI / MQTT ----------------------
 void connectWiFi() {
@@ -85,10 +171,11 @@ void connectWiFi() {
   if (WiFi.status() == WL_CONNECTED) {
     Serial.print("IP: ");
     Serial.println(WiFi.localIP());
+    // Hora real (UTC) para calcular la latencia end-to-end contra el reloj de la PC
+    configTime(0, 0, "pool.ntp.org", "time.google.com");
   }
 }
 
-// Reconexión no bloqueante al broker (con Last Will para detectar desconexión)
 void reconnectMqtt() {
   if (mqtt.connected()) return;
   if (millis() - prevReconnect < RECONNECT_INTERVAL_MS) return;
@@ -103,6 +190,7 @@ void reconnectMqtt() {
                    "{\"node_id\":\"ESP32_EDGE_01\",\"online\":false}")) {
     Serial.println("OK");
     mqtt.publish(TOPIC_STATUS, "{\"node_id\":\"ESP32_EDGE_01\",\"online\":true}", true);
+    mqtt.subscribe(TOPIC_CONTROL, 1);   // escucha comandos del dashboard
   } else {
     Serial.print("fallo, rc=");
     Serial.println(mqtt.state());
@@ -114,21 +202,19 @@ void setup() {
   Serial.begin(115200);
   delay(1000);
 
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LOW);
+
   dht.begin();
   analogReadResolution(12);
   analogSetAttenuation(ADC_11db);
 
-  for (int i = 0; i < WINDOW_SIZE; i++) {
-    tempBuffer[i] = 0;
-    humBuffer[i] = 0;
-    gasBuffer[i] = 0;
-  }
-
   connectWiFi();
   mqtt.setServer(MQTT_HOST, MQTT_PORT);
-  mqtt.setBufferSize(512);
+  mqtt.setBufferSize(768);
+  mqtt.setCallback(onMqttMessage);
 
-  Serial.println("{\"status\":\"Nodo iniciado - DHT11 + MQ135 + MQTT\"}");
+  Serial.println("{\"status\":\"Nodo iniciado - Practica 3 (MQTT bidireccional)\"}");
 }
 
 // ---------------------- LOOP ----------------------
@@ -138,55 +224,64 @@ void loop() {
 
   unsigned long ahora = millis();
 
-  if (ahora - lastSampleTime >= SAMPLE_INTERVAL_MS) {
-    lastSampleTime = ahora;
-
-    float humedadRaw = dht.readHumidity();
-    float tempRaw    = dht.readTemperature();
-
-    // Si el DHT11 falla (NaN) se omite el ciclo para no contaminar el filtro
-    if (isnan(humedadRaw) || isnan(tempRaw)) {
-      Serial.println("{\"error\":\"lectura DHT11 invalida, se omite el ciclo\"}");
-      return;
+  // ---- Lectura del DHT11 (lenta, cada 2 s) ----
+  if (ahora - lastDhtRead >= DHT_INTERVAL_MS) {
+    lastDhtRead = ahora;
+    float h = dht.readHumidity();
+    float t = dht.readTemperature();
+    if (isnan(h) || isnan(t)) {
+      Serial.println("{\"error\":\"lectura DHT11 invalida, se conserva el ultimo valor\"}");
+    } else {
+      humRaw = h;  tempRaw = t;
+      humFilt  = fHum.add(h);
+      tempFilt = fTemp.add(t);
+      dhtListo = true;
     }
+  }
+
+  // ---- Publicación de telemetría (intervalo configurable) ----
+  if (dhtListo && mqtt.connected() && ahora - lastPublish >= publishIntervalMs) {
+    lastPublish = ahora;
 
     int gasRaw = analogRead(MQ135_PIN);
+    float gasFilt = fGas.add((float)gasRaw);
 
-    float tempFiltered = promedioMovil(tempBuffer, tempRaw);
-    float humFiltered  = promedioMovil(humBuffer,  humedadRaw);
-    float gasFiltered  = promedioMovil(gasBuffer,  (float)gasRaw);
+    const char* estadoTemp = (tempFilt >= UMBRAL_TEMP) ? "ALERTA" : "OK";
+    const char* estadoGas  = (gasFilt  >= UMBRAL_GAS)  ? "ALERTA" : "OK";
 
-    bufferIndex++;
-    if (bufferIndex >= WINDOW_SIZE) { bufferIndex = 0; bufferLleno = true; }
+    // timestamp_ms: tiempo Unix en ms (NTP). uptime_ms: millis() del ESP32.
+    // timestamp_ms es un entero de 64 bits; se inserta como número JSON crudo
+    // para evitar truncarlo a 32 bits.
+    char ts[24];
+    int64_t ms;
+    if (epochMs(ms)) snprintf(ts, sizeof(ts), "%lld", (long long)ms);
+    else             snprintf(ts, sizeof(ts), "0");   // sin NTP: el backend no calcula latencia
 
-    // ---- Evaluación de alertas ----
-    const char* estadoTemp = (tempFiltered >= UMBRAL_TEMP) ? "ALERTA" : "OK";
-    const char* estadoGas  = (gasFiltered  >= UMBRAL_GAS)  ? "ALERTA" : "OK";
-
-    // ---- Payload JSON (mismos campos de la Práctica #1 + seq y rssi) ----
-    StaticJsonDocument<384> doc;
+    StaticJsonDocument<512> doc;
     doc["node_id"]       = NODE_ID;
-    doc["seq"]           = seq++;
+    doc["sequence_id"]   = sequenceId++;
+    doc["timestamp_ms"]  = serialized(ts);
+    doc["uptime_ms"]     = millis();
+    doc["sensor_value"]  = gasRaw;                 // valor principal medido (MQ135, ADC 0-4095)
+    doc["gas_filtered"]  = r2(gasFilt);
     doc["temp_raw"]      = r2(tempRaw);
-    doc["temp_filtered"] = r2(tempFiltered);
+    doc["temp_filtered"] = r2(tempFilt);
+    doc["hum_raw"]       = r2(humRaw);
+    doc["hum_filtered"]  = r2(humFilt);
     doc["estado_temp"]   = estadoTemp;
-    doc["hum_raw"]       = r2(humedadRaw);
-    doc["hum_filtered"]  = r2(humFiltered);
-    doc["gas_raw"]       = gasRaw;
-    doc["gas_filtered"]  = r2(gasFiltered);
     doc["estado_gas"]    = estadoGas;
+    doc["interval_ms"]   = publishIntervalMs;
     doc["rssi"]          = WiFi.RSSI();
     doc["heap_free"]     = ESP.getFreeHeap();
 
-    char payload[384];
+    char payload[512];
     size_t n = serializeJson(doc, payload, sizeof(payload));
+    bool ok = mqtt.publish(TOPIC_TELEM, (const uint8_t*)payload, n, false);
 
-    if (mqtt.connected()) {
-      bool ok = mqtt.publish(TOPIC_TELEM, (const uint8_t*)payload, n, false);
+    // A 100 ms se imprime solo 1 de cada 10 para no saturar el puerto serie
+    if (publishIntervalMs >= 500 || (sequenceId % 10) == 0) {
       Serial.print(ok ? "[PUB] " : "[FALLO] ");
-    } else {
-      Serial.print("[SIN MQTT] ");
+      Serial.println(payload);
     }
-    Serial.println(payload);
   }
 }

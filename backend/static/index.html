@@ -3,9 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Dashboard IoT - CETI</title>
+<title>Dashboard IoT P3 - CETI</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
 <style>
-  :root { --bg:#0f172a; --card:#1e293b; --txt:#e2e8f0; --mut:#94a3b8; --ok:#22c55e; --warn:#ef4444; --acc:#38bdf8; }
+  :root { --bg:#0f172a; --card:#1e293b; --txt:#e2e8f0; --mut:#94a3b8; --ok:#22c55e; --warn:#ef4444; --acc:#38bdf8; --amb:#f59e0b; }
   * { box-sizing: border-box; }
   body { margin:0; font-family: system-ui, sans-serif; background:var(--bg); color:var(--txt); padding:16px; }
   header { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:16px; }
@@ -13,114 +14,230 @@
   h3 { margin:16px 0 8px; }
   .pill { padding:4px 12px; border-radius:999px; font-size:.8rem; background:var(--card); }
   .pill.on { color:var(--ok); } .pill.off { color:var(--warn); }
-  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:12px; margin-bottom:16px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; margin-bottom:16px; }
   .card { background:var(--card); border-radius:12px; padding:16px; }
   .card .lbl { color:var(--mut); font-size:.8rem; }
-  .card .val { font-size:2rem; font-weight:700; margin-top:4px; }
-  .card .est { font-size:.8rem; margin-top:4px; min-height:1em; }
+  .card .val { font-size:1.9rem; font-weight:700; margin-top:4px; }
+  .card .sub { font-size:.78rem; color:var(--mut); margin-top:4px; min-height:1em; }
   .OK { color:var(--ok); } .ALERTA { color:var(--warn); }
-  .charts { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:12px; margin-bottom:16px; }
+  .charts { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:12px; margin-bottom:16px; }
   .chart { background:var(--card); border-radius:12px; padding:12px; }
   .chart .ttl { color:var(--mut); font-size:.8rem; margin-bottom:6px; }
-  canvas { width:100%; height:170px; display:block; }
+  .chart .box { position:relative; height:200px; }
+  .ctrl { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:8px; }
+  button { background:#334155; color:var(--txt); border:0; border-radius:8px; padding:8px 14px; cursor:pointer; font-size:.9rem; }
+  button:hover { background:#475569; }
+  button.on { background:var(--ok); color:#052e16; }
+  button.sel { outline:2px solid var(--acc); }
+  .badge { padding:3px 10px; border-radius:999px; font-size:.8rem; background:#0f172a; }
+  .pend { color:var(--amb); } .conf { color:var(--ok); } .venc { color:var(--warn); }
+  table { width:100%; border-collapse:collapse; font-size:.8rem; }
+  th, td { text-align:right; padding:6px 8px; border-bottom:1px solid #334155; }
+  th:first-child, td:first-child { text-align:left; }
+  th { color:var(--mut); font-weight:600; }
   pre { background:var(--card); padding:12px; border-radius:12px; overflow:auto; font-size:.8rem; }
+  a { color:var(--acc); }
 </style>
 </head>
 <body>
 <header>
-  <h1>Dashboard IoT · ESP32_EDGE_01</h1>
+  <h1>Dashboard IoT · Práctica 3 · ESP32_EDGE_01</h1>
   <div><span id="ws" class="pill off">WebSocket: desconectado</span>
        <span id="node" class="pill off">Nodo: desconocido</span></div>
 </header>
 
 <section class="grid">
-  <div class="card"><div class="lbl">Temperatura (°C)</div><div class="val" id="temp">--</div><div class="est" id="e_temp"></div></div>
-  <div class="card"><div class="lbl">Humedad (%)</div><div class="val" id="hum">--</div></div>
-  <div class="card"><div class="lbl">Gas MQ135</div><div class="val" id="gas">--</div><div class="est" id="e_gas"></div></div>
-  <div class="card"><div class="lbl">RSSI (dBm)</div><div class="val" id="rssi">--</div></div>
-  <div class="card"><div class="lbl">Heap libre (bytes)</div><div class="val" id="heap">--</div></div>
-  <div class="card"><div class="lbl">Paquetes perdidos (seq)</div><div class="val" id="lost">0</div></div>
+  <div class="card"><div class="lbl">Latencia actual (ms)</div><div class="val" id="lat">--</div><div class="sub" id="latsub">L = t_recepción − t_envío</div></div>
+  <div class="card"><div class="lbl">Latencia media / P95 (ms)</div><div class="val" id="latm">--</div><div class="sub" id="latsub2"></div></div>
+  <div class="card"><div class="lbl">Pérdida de paquetes (%)</div><div class="val" id="loss">0.00</div><div class="sub" id="losssub"></div></div>
+  <div class="card"><div class="lbl">Sensor MQ135 (ADC)</div><div class="val" id="gas">--</div><div class="sub" id="egas"></div></div>
+  <div class="card"><div class="lbl">Temperatura (°C)</div><div class="val" id="temp">--</div><div class="sub" id="etemp"></div></div>
+  <div class="card"><div class="lbl">Humedad (%)</div><div class="val" id="hum">--</div><div class="sub" id="rssi"></div></div>
+</section>
+
+<section class="card" style="margin-bottom:16px">
+  <div class="lbl">Control bidireccional · Dashboard → WebSocket → FastAPI → MQTT → ESP32 (GPIO13)</div>
+  <div class="ctrl">
+    <button id="btnOn">Encender LED</button>
+    <button id="btnOff">Apagar LED</button>
+    <span class="badge" id="ledBadge">LED: desconocido</span>
+    <span class="badge" id="cmdBadge">Sin comandos</span>
+    <span class="badge" id="rtt">RTT comando: --</span>
+  </div>
+  <div class="ctrl">
+    <span class="lbl">Intervalo de envío del ESP32:</span>
+    <button class="ivl" data-ms="100">100 ms</button>
+    <button class="ivl" data-ms="500">500 ms</button>
+    <button class="ivl" data-ms="1000">1000 ms</button>
+    <button id="btnReset">Nueva medición (mismo intervalo)</button>
+    <span class="badge" id="ivlBadge">Intervalo: --</span>
+  </div>
+  <div class="sub" style="margin-top:8px">Una orden solo se considera aplicada cuando el ESP32 publica su acuse en el tópico de estado. Cambiar el intervalo inicia automáticamente una nueva medición.</div>
 </section>
 
 <section class="charts">
-  <div class="chart"><div class="ttl">Temperatura (°C)</div><canvas id="c_temp" width="600" height="170"></canvas></div>
-  <div class="chart"><div class="ttl">Humedad (%)</div><canvas id="c_hum" width="600" height="170"></canvas></div>
-  <div class="chart"><div class="ttl">Gas MQ135 </div><canvas id="c_gas" width="600" height="170"></canvas></div>
+  <div class="chart"><div class="ttl">Sensor MQ135 (ADC 0-4095)</div><div class="box"><canvas id="c_gas"></canvas></div></div>
+  <div class="chart"><div class="ttl">Latencia end-to-end (ms)</div><div class="box"><canvas id="c_lat"></canvas></div></div>
+  <div class="chart"><div class="ttl">Temperatura (°C) y humedad (%)</div><div class="box"><canvas id="c_th"></canvas></div></div>
 </section>
+
+<h3>Resultados por medición (desde SQLite) · <a href="/api/v1/export.csv">Descargar CSV</a> <button id="btnTabla" style="margin-left:8px">Actualizar</button></h3>
+<div class="card" style="overflow:auto">
+<table id="tabla">
+  <thead><tr><th>Sesión</th><th>Intervalo (ms)</th><th>Recibidos</th><th>Esperados</th><th>Pérdida (%)</th><th>L media (ms)</th><th>L mediana</th><th>L P95</th><th>L máx</th><th>Jitter (σ)</th></tr></thead>
+  <tbody></tbody>
+</table>
+</div>
 
 <h3>Último payload JSON</h3>
 <pre id="json">esperando datos...</pre>
 
 <script>
-const MAX = 60;
-const series = { temp: [], hum: [], gas: [] };
+const MAX = 150;
 const $ = id => document.getElementById(id);
-let lastSeq = null, lost = 0;
+let ws = null;
 
-function drawChart(canvasId, arr, color) {
-  const c = $(canvasId), g = c.getContext("2d");
-  g.clearRect(0, 0, c.width, c.height);
-  if (arr.length < 2) return;
-  let lo = Math.min(...arr), hi = Math.max(...arr);
-  if (hi - lo < 1e-6) { lo -= 1; hi += 1; }
-  const pad = (hi - lo) * 0.1; lo -= pad; hi += pad;
-  const rng = hi - lo;
-  g.beginPath(); g.strokeStyle = color; g.lineWidth = 2;
-  arr.forEach((v, i) => {
-    const x = (i / (MAX - 1)) * (c.width - 60) + 50;
-    const y = c.height - 15 - ((v - lo) / rng) * (c.height - 30);
-    i ? g.lineTo(x, y) : g.moveTo(x, y);
+// ---------------- Gráficas (Chart.js) ----------------
+function mkChart(id, datasets, yTitles) {
+  const scales = { x: { display: false } };
+  datasets.forEach((d, i) => {
+    scales[d.yAxisID] = { position: i ? "right" : "left", grid: { color: "#334155", drawOnChartArea: i === 0 },
+                          ticks: { color: "#94a3b8" }, title: { display: !!yTitles, text: yTitles ? yTitles[i] : "", color: "#94a3b8" } };
   });
-  g.stroke();
-  g.fillStyle = "#94a3b8"; g.font = "12px sans-serif";
-  g.fillText(hi.toFixed(1), 4, 18);
-  g.fillText(lo.toFixed(1), 4, c.height - 6);
+  return new Chart($(id), {
+    type: "line",
+    data: { labels: [], datasets: datasets.map(d => ({ ...d, data: [], borderWidth: 2, pointRadius: 0, tension: 0.2 })) },
+    options: { animation: false, maintainAspectRatio: false, interaction: { mode: "index", intersect: false },
+               plugins: { legend: { labels: { color: "#94a3b8" }, display: datasets.length > 1 } }, scales }
+  });
+}
+const chGas = mkChart("c_gas", [{ label: "sensor_value", borderColor: "#22c55e", yAxisID: "y" }]);
+const chLat = mkChart("c_lat", [{ label: "latencia (ms)", borderColor: "#38bdf8", yAxisID: "y" }]);
+const chTh  = mkChart("c_th",  [{ label: "Temp °C", borderColor: "#f59e0b", yAxisID: "y" },
+                                { label: "Hum %",   borderColor: "#a78bfa", yAxisID: "y1" }]);
+
+function push(chart, label, ...vals) {
+  chart.data.labels.push(label);
+  chart.data.datasets.forEach((ds, i) => ds.data.push(vals[i]));
+  if (chart.data.labels.length > MAX) {
+    chart.data.labels.shift();
+    chart.data.datasets.forEach(ds => ds.data.shift());
+  }
+}
+const fmt = (v, d = 1) => (v === null || v === undefined) ? "--" : Number(v).toFixed(d);
+
+// ---------------- Telemetría y métricas ----------------
+function setMetricas(m) {
+  if (!m) return;
+  $("loss").textContent = fmt(m.perdida_pct, 2);
+  $("loss").className = "val " + (m.perdida_pct > 1 ? "ALERTA" : "");
+  $("losssub").textContent = `${m.recibidos ?? 0} recibidos de ${m.esperados ?? 0} esperados (${m.perdidos ?? 0} perdidos)`;
+  $("latm").textContent = m.lat_media !== undefined ? `${fmt(m.lat_media)} / ${fmt(m.lat_p95)}` : "--";
+  $("latsub2").textContent = m.lat_media !== undefined ? `máx ${fmt(m.lat_max)} · σ ${fmt(m.lat_jitter)} · n=${m.lat_n}` : "sin hora válida en el ESP32 (NTP)";
+  if (m.intervalo_ms) $("ivlBadge").textContent = `Intervalo: ${m.intervalo_ms} ms · sesión #${m.sesion}`;
+  marcarIntervalo(m.intervalo_ms);
 }
 
-function drawAll() {
-  drawChart("c_temp", series.temp, "#f59e0b");
-  drawChart("c_hum",  series.hum,  "#38bdf8");
-  drawChart("c_gas",  series.gas,  "#22c55e");
+function marcarIntervalo(ms) {
+  document.querySelectorAll(".ivl").forEach(b => b.classList.toggle("sel", Number(b.dataset.ms) === ms));
 }
 
-function setEstado(el, v) { el.textContent = v; el.className = "est " + v; }
-
-function onTelemetry(d) {
-  // Ignora mensajes que no sigan el formato de la Práctica #1 (p. ej. pruebas viejas)
-  if (d.temp_filtered === undefined || d.hum_filtered === undefined || d.gas_filtered === undefined) return;
-
-  $("temp").textContent = d.temp_filtered.toFixed(1);
-  $("hum").textContent  = d.hum_filtered.toFixed(1);
-  $("gas").textContent  = d.gas_filtered.toFixed(1);
-  $("rssi").textContent = d.rssi;
-  $("heap").textContent = d.heap_free;
-  setEstado($("e_temp"), d.estado_temp);
-  setEstado($("e_gas"),  d.estado_gas);
+function onTelemetry(msg, redraw = true) {
+  const d = msg.data;
+  $("gas").textContent  = fmt(d.sensor_value, 0);
+  $("temp").textContent = fmt(d.temp_filtered);
+  $("hum").textContent  = fmt(d.hum_filtered);
+  $("rssi").textContent = `RSSI ${d.rssi ?? "--"} dBm · heap ${d.heap_free ?? "--"} B`;
+  $("egas").textContent = d.estado_gas ? "Estado gas: " + d.estado_gas : "";
+  $("egas").className = "sub " + (d.estado_gas || "");
+  $("etemp").textContent = d.estado_temp ? "Estado temp: " + d.estado_temp : "";
+  $("etemp").className = "sub " + (d.estado_temp || "");
+  $("lat").textContent = fmt(d.latencia, 1);
+  $("latsub").textContent = d.latencia === null ? "ESP32 sin hora NTP: no hay latencia" : `seq ${d.sequence_id} · L = t_recepción − t_envío`;
   $("json").textContent = JSON.stringify(d, null, 2);
 
-  if (lastSeq !== null && d.seq > lastSeq + 1) lost += d.seq - lastSeq - 1;
-  lastSeq = d.seq;
-  $("lost").textContent = lost;
-
-  series.temp.push(d.temp_filtered);
-  series.hum.push(d.hum_filtered);
-  series.gas.push(d.gas_filtered);
-  for (const k in series) if (series[k].length > MAX) series[k].shift();
+  const lbl = d.sequence_id;
+  push(chGas, lbl, d.sensor_value);
+  push(chLat, lbl, d.latencia);
+  push(chTh,  lbl, d.temp_filtered, d.hum_filtered);
+  if (redraw) { chGas.update("none"); chLat.update("none"); chTh.update("none"); }
+  setMetricas(msg.metricas);
 }
 
+// ---------------- Control ----------------
+function enviar(obj) {
+  if (!ws || ws.readyState !== 1) { alert("WebSocket desconectado"); return; }
+  ws.send(JSON.stringify(obj));
+}
+$("btnOn").onclick  = () => enviar({ action: "led", state: "ON" });
+$("btnOff").onclick = () => enviar({ action: "led", state: "OFF" });
+$("btnReset").onclick = () => enviar({ action: "reset_metrics" });
+document.querySelectorAll(".ivl").forEach(b => b.onclick = () => enviar({ action: "set_interval", interval_ms: Number(b.dataset.ms) }));
+
+function setCmd(texto, clase) { $("cmdBadge").textContent = texto; $("cmdBadge").className = "badge " + clase; }
+
+function onAck(a) {
+  if (a.state === "VENCIDO") { setCmd("Comando vencido (sin acuse del ESP32)", "venc"); return; }
+  if (a.applied) {
+    setCmd(`Confirmado: ${a.action} ${a.state}`, "conf");
+    if (a.action === "led") setLed(a.state);
+    if (a.interval_ms) { $("ivlBadge").textContent = `Intervalo: ${a.interval_ms} ms`; marcarIntervalo(a.interval_ms); }
+  } else {
+    setCmd(`Rechazado por el ESP32: ${a.action}`, "venc");
+  }
+  if (a.rtt_ms !== null && a.rtt_ms !== undefined) $("rtt").textContent = `RTT comando: ${fmt(a.rtt_ms)} ms`;
+}
+function setLed(s) {
+  $("ledBadge").textContent = "LED: " + (s === "ON" ? "Encendido" : s === "OFF" ? "Apagado" : "desconocido");
+  $("btnOn").classList.toggle("on", s === "ON");
+}
+
+// ---------------- Tabla de pruebas ----------------
+async function cargarTabla() {
+  try {
+    const r = await fetch("/api/v1/pruebas");
+    const filas = await r.json();
+    const tb = document.querySelector("#tabla tbody");
+    tb.innerHTML = "";
+    filas.forEach(f => {
+      const tr = document.createElement("tr");
+      [f.sesion, f.intervalo_ms ?? "--", f.recibidos, f.esperados, fmt(f.perdida_pct, 2),
+       fmt(f.lat_media), fmt(f.lat_mediana), fmt(f.lat_p95), fmt(f.lat_max), fmt(f.lat_jitter)]
+        .forEach(v => { const td = document.createElement("td"); td.textContent = v; tr.appendChild(td); });
+      tb.appendChild(tr);
+    });
+  } catch (e) { /* servidor no disponible */ }
+}
+$("btnTabla").onclick = cargarTabla;
+setInterval(cargarTabla, 10000);
+
+// ---------------- WebSocket ----------------
 function connect() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  const ws = new WebSocket(`${proto}://${location.host}/ws`);
-  ws.onopen = () => { $("ws").textContent = "WebSocket: conectado"; $("ws").className = "pill on"; };
+  ws = new WebSocket(`${proto}://${location.host}/ws/telemetria`);
+  ws.onopen = () => { $("ws").textContent = "WebSocket: conectado"; $("ws").className = "pill on"; cargarTabla(); };
   ws.onclose = () => { $("ws").textContent = "WebSocket: reconectando..."; $("ws").className = "pill off"; setTimeout(connect, 2000); };
   ws.onmessage = ev => {
     const m = JSON.parse(ev.data);
-    if (m.type === "history") { m.data.forEach(onTelemetry); drawAll(); }
-    else if (m.type === "telemetria") { onTelemetry(m.data); drawAll(); }
-    else if (m.type === "status") {
-      const on = m.data.online;
-      $("node").textContent = "Nodo: " + (on ? "en línea" : "fuera de línea");
-      $("node").className = "pill " + (on ? "on" : "off");
+    switch (m.type) {
+      case "history":
+        [chGas, chLat, chTh].forEach(c => { c.data.labels = []; c.data.datasets.forEach(ds => ds.data = []); });
+        m.data.forEach(x => onTelemetry(x, false));
+        [chGas, chLat, chTh].forEach(c => c.update("none"));
+        setMetricas(m.metricas);
+        break;
+      case "telemetria": onTelemetry(m); break;
+      case "metricas": setMetricas(m.metricas); break;
+      case "comando": setCmd(`Pendiente: ${m.data.action} ${m.data.state ?? m.data.interval_ms}…`, "pend"); break;
+      case "ack": onAck(m.data); break;
+      case "actuador": if (m.data.led) setLed(m.data.led); break;
+      case "error": alert(m.data.detalle); break;
+      case "status": {
+        const on = m.data.online;
+        $("node").textContent = "Nodo: " + (on ? "en línea" : "fuera de línea");
+        $("node").className = "pill " + (on ? "on" : "off");
+        break;
+      }
     }
   };
 }
